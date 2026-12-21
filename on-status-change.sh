@@ -21,6 +21,7 @@ TRACE = STATE_DIR / "diagnostics.jsonl"
 SCRIPT = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else None
 PLUGIN_ID = os.environ.get("HERDR_PLUGIN_ID", "jerryfane.plan-approve")
 TERMINAL_STATUS_LINE = re.compile(r"─{10,}(?:\s+[^\r\n]*)?")
+MODAL_TOP_RULE = re.compile(r"─{10,}")
 MORE_LINES = re.compile(r"↑ [1-9]\d* more lines?")
 MENU_HINTS = {"Esc to cancel", "Tab to amend", "ctrl+e to explain", "Enter to select"}
 NUMBERED_OPTION = re.compile(r"(❯\s*)?(\d+)\.\s+(.+)")
@@ -44,6 +45,15 @@ def blocked_claude():
 
 def read_screen(pane=None):
     return herdr("read", pane or PANE, "--source", "visible", "--lines", "40", "--format", "text")
+
+
+def modal_content(lines, first_option):
+    # Background output can redraw above a Claude modal while it has focus.
+    # Keep the visible action text inside the modal when checking identity.
+    for i in range(first_option - 1, -1, -1):
+        if MODAL_TOP_RULE.fullmatch(lines[i]):
+            return tuple(lines[i + 1:])
+    return tuple(lines)
 
 
 def yes_no_menu(screen):
@@ -91,9 +101,11 @@ def yes_no_menu(screen):
         if not question.endswith(("?", "？")):
             return None
         if (yes, no) == ("❯ Yes", "No"):
-            return 0, 0, (*lines[:-2], "Yes", "No")
+            lines[-2:] = ["Yes", "No"]
+            return 0, 0, modal_content(lines, len(lines) - 2)
         if (yes, no) == ("Yes", "❯ No"):
-            return 1, 0, (*lines[:-2], "Yes", "No")
+            lines[-2:] = ["Yes", "No"]
+            return 1, 0, modal_content(lines, len(lines) - 2)
         return None
 
     focused_options = [index for index, (_, focused, _, _) in enumerate(options) if focused]
@@ -101,7 +113,7 @@ def yes_no_menu(screen):
         return None
     for i, _, number, label in options:
         lines[i] = f"{number}. {label}"
-    return focused_options[0], target, tuple(lines)
+    return focused_options[0], target, modal_content(lines, options[0][0])
 
 
 def log(message):
@@ -253,11 +265,17 @@ def main():
             for _ in range(5):
                 time.sleep(0.1)
                 current = yes_no_menu(read_screen())
-                if current != (focused, target, content):
+                if current == (target, target, content):
                     break
-            if current != (target, target, content) or not blocked_claude():
-                trace("hook", "cursor_not_confirmed", PANE, target=target + 1,
+                if current and current[1:] != (target, content):
+                    trace("hook", "prompt_changed_after_cursor_key", PANE, target=target + 1)
+                    return
+            if current != (target, target, content):
+                trace("hook", "cursor_timeout", PANE, target=target + 1,
                       focused=current[0] + 1 if current else None)
+                return
+            if not blocked_claude():
+                trace("hook", "left_blocked_after_cursor_key", PANE)
                 return
         herdr("send-keys", PANE, "Enter")
         trace("hook", "enter_sent", PANE, target=target + 1)
