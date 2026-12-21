@@ -16,15 +16,11 @@ HERDR = os.environ.get("HERDR_BIN_PATH") or "herdr"
 PANE = os.environ.get("HERDR_PANE_ID", "")
 STATE_DIR = Path(os.environ.get("HERDR_PLUGIN_STATE_DIR") or tempfile.gettempdir())
 LOG = Path(os.environ.get("PLAN_APPROVE_LOG") or STATE_DIR / "plan-approve.log")
-FOOTER = {"Esc to cancel", "Tab to amend"}
 TERMINAL_STATUS_LINE = re.compile(r"─{10,}(?:\s+[^\r\n]*)?")
 MORE_LINES = re.compile(r"↑ [1-9]\d* more lines?")
-COMMAND_BORDER = re.compile(r"╌{10,}")
-FILE_QUESTION = re.compile(r"Do you want to (?:make this edit to|create|overwrite) .+\?")
-REMEMBER_OPTION = re.compile(
-    r"2\. Yes, (?:and (?:don't ask again|switch to accept edits)|allow all edits)"
-    r"(?:[ :,(].*)?"
-)
+MENU_HINTS = {"Esc to cancel", "Tab to amend", "ctrl+e to explain", "Enter to select"}
+NUMBERED_OPTION = re.compile(r"(❯\s*)?(\d+)\.\s+(.+)")
+YES_WITH_OPTION = re.compile(r"Yes(?:[ ,+(:–—-].*\S)")
 
 
 def herdr(*args):
@@ -38,119 +34,66 @@ def blocked_claude():
     return pane.get("agent") == "claude" and pane.get("agent_status") == "blocked"
 
 
-def read_screen(source, count):
-    return herdr("read", PANE, "--source", source, "--lines", count, "--format", "text")
+def read_screen():
+    return herdr("read", PANE, "--source", "visible", "--lines", "40", "--format", "text")
 
 
-def permission_menu(screen):
-    lines = screen.splitlines()
-    while lines and not lines[-1].strip(" \t│"):
+def yes_no_menu(screen):
+    rows = [line for line in screen.splitlines() if line.strip(" \t│")]
+    lines = [line.strip(" \t│") for line in rows]
+    # Claude can render its session status below the active modal.
+    if lines and TERMINAL_STATUS_LINE.fullmatch(lines[-1]):
         lines.pop()
-    # This Claude layout renders its session status on the horizontal rule
-    # below the modal. Only remove that one bottom row, never a later prompt.
-    if lines and TERMINAL_STATUS_LINE.fullmatch(lines[-1].strip(" \t│")):
-        lines.pop()
-        while lines and not lines[-1].strip(" \t│"):
-            lines.pop()
     if len(lines) < 4:
         return None
-    hints = set(re.split(r"\s*·\s*", lines[-1].strip(" \t│")))
-    if not FOOTER <= hints <= FOOTER | {"ctrl+e to explain"}:
+    hints = set(re.split(r"\s*·\s*", lines.pop()))
+    if "Esc to cancel" not in hints or not hints <= MENU_HINTS:
+        return None
+    if lines and MORE_LINES.fullmatch(lines[-1]):
+        lines.pop()
+    if len(lines) < 3:
         return None
 
-    # Match the active menu directly above the footer. A Yes elsewhere on
-    # screen could be chat text, a previous dialog, or a user question.
-    rows = [line for line in lines[:-1] if line.strip(" \t│")]
-    menu = [line.strip(" \t│") for line in rows]
-    # Claude shows the number of lines above the viewport below long menus.
-    if menu and MORE_LINES.fullmatch(menu[-1]):
-        menu.pop()
-    if len(menu) < 3:
-        return None
-    if menu[-2:] == ["❯ 1. Yes", "2. No"]:
-        question_index = len(menu) - 3
-    elif menu[-1] == "3. No":
-        # The persistent approval option can wrap in narrow panes.
-        option_index = len(menu) - 2
-        while option_index >= 2 and not re.match(r"(?:❯|\d+\.)", menu[option_index]):
-            option_index -= 1
-        if (
-            option_index < 2
-            or menu[option_index - 1] != "❯ 1. Yes"
-            or not REMEMBER_OPTION.fullmatch(menu[option_index])
-        ):
-            return None
-        question_index = option_index - 2
+    options = []
+    for i in range(len(lines) - 1, -1, -1):
+        match = NUMBERED_OPTION.fullmatch(lines[i])
+        if match:
+            focused, number, label = match.groups()
+            options.insert(0, (i, bool(focused), number, label))
+            if number == "1":
+                break
+        else:
+            # A long second label can wrap onto a more deeply indented row.
+            if not options or options[0][2] != "3" or len(rows[i]) - len(rows[i].lstrip()) < 4:
+                break
+
+    labels = [(number, label) for _, _, number, label in options]
+    if labels == [("1", "Yes"), ("2", "No")]:
+        target = 0
+    elif (
+        len(labels) == 3
+        and labels[0] == ("1", "Yes")
+        and labels[1][0] == "2"
+        and YES_WITH_OPTION.fullmatch(labels[1][1])
+        and labels[2] == ("3", "No")
+    ):
+        target = 1
     else:
+        question, yes, no = lines[-3:]
+        if not question.endswith(("?", "？")):
+            return None
+        if (yes, no) == ("❯ Yes", "No"):
+            return 0, 0, (*lines[:-2], "Yes", "No")
+        if (yes, no) == ("Yes", "❯ No"):
+            return 1, 0, (*lines[:-2], "Yes", "No")
         return None
 
-    question = menu[question_index]
-    is_bash = question == "Do you want to proceed?"
-    if not (is_bash or FILE_QUESTION.fullmatch(question)):
+    focused_options = [index for index, (_, focused, _, _) in enumerate(options) if focused]
+    if len(focused_options) != 1:
         return None
-    return is_bash, rows[:question_index]
-
-
-def permission_heading(is_bash, rows):
-
-    # Identify the current prompt by its heading. Claude chat can contain
-    # these same option labels, and plan/user questions can contain Yes/No.
-    headings = {
-        "Bash command",
-        "Edit file",
-        "Create file",
-        "Write file",
-        "Overwrite file",
-    }
-    for row in reversed(rows):
-        if row.lstrip().startswith("│"):
-            continue
-        line = row.strip(" \t│")
-        heading = line.split(" · ", 1)[0]
-        if heading in headings:
-            return (heading == "Bash command") == is_bash
-        if line.startswith(("❯", "Do you want to ", "Would you like to ", "Esc to cancel")):
-            break
-    return False
-
-
-def bash_command_box(rows):
-    borders = [i for i, row in enumerate(rows) if COMMAND_BORDER.fullmatch(row.strip())]
-    if len(borders) < 2:
-        return False
-    start, end = borders[-2:]
-    # Tie a scrolled-off heading to the command box directly above the menu.
-    # An older Bash dialog anywhere else in scrollback cannot satisfy this.
-    return (
-        any(row.strip() == "Bash command" for row in rows[max(0, start - 2):start])
-        and end > start + 1
-        and all(row.lstrip().startswith("│") for row in rows[start + 1:end])
-        and not any(
-            row.lstrip().startswith(("❯", "Do you want to ", "Would you like to ", "Esc to cancel"))
-            for row in rows[end + 1:]
-        )
-    )
-
-
-def read_permission():
-    visible = read_screen("visible", "40")
-    menu = permission_menu(visible)
-    if menu is None:
-        return None
-    is_bash, rows = menu
-    if permission_heading(is_bash, rows):
-        return visible
-    if not is_bash:
-        return None
-
-    recent = read_screen("recent", "500")
-    visible_lines = visible.splitlines()
-    if recent.splitlines()[-len(visible_lines):] != visible_lines:
-        return None
-    menu = permission_menu(recent)
-    if menu is not None and menu[0] and bash_command_box(menu[1]):
-        return recent
-    return None
+    for i, _, number, label in options:
+        lines[i] = f"{number}. {label}"
+    return focused_options[0], target, tuple(lines)
 
 
 def log(message):
@@ -177,19 +120,31 @@ def main():
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if not blocked_claude():
             return
-        screen = read_permission()
-        if screen is None:
+        screen = read_screen()
+        menu = yes_no_menu(screen)
+        if menu is None:
             return
 
         # Preserve the upstream two-read check, including the current cursor.
         time.sleep(2)
-        if not blocked_claude() or read_permission() != screen:
+        if not blocked_claude() or read_screen() != screen:
             return
+        focused, target, content = menu
         if os.environ.get("PLAN_APPROVE_DRYRUN") == "1":
-            log(f"DRYRUN would approve one-time permission on {PANE}")
+            log(f"DRYRUN would select option {target + 1} on {PANE}")
             return
+        if focused != target:
+            direction = "Down" if focused < target else "Up"
+            herdr("send-keys", PANE, *([direction] * abs(target - focused)))
+            for _ in range(5):
+                time.sleep(0.1)
+                current = yes_no_menu(read_screen())
+                if current != (focused, target, content):
+                    break
+            if current != (target, target, content) or not blocked_claude():
+                return
         herdr("send-keys", PANE, "Enter")
-        log(f"APPROVED one-time permission on {PANE}")
+        log(f"SELECTED option {target + 1} on {PANE}")
 
 
 try:
