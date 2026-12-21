@@ -1,9 +1,16 @@
 id = "jerryfane.plan-approve"
 name = "Plan Approve"
 version = "0.1.0"
-description = "Auto-approve Claude Code plan-mode dialogs so agents plan and then execute without a keypress."
+description = "Select Yes on Claude Code confirmation dialogs and record approval diagnostics."
 min_herdr_version = "0.8.0"
 platforms = ["linux", "macos"]
+
+[[startup]]
+command = ["./on-status-change.sh", "--start-observer"]
+
+[[events]]
+on = "workspace.focused"
+command = ["./on-status-change.sh", "--start-observer"]
 
 # Fires on every pane agent-status change, globally. The handler exits in microseconds
 # unless the pane is actually blocked, so the common case costs effectively nothing.

@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Local adaptation of herdr-plan-approve (MIT, Jerry Fanelli).
-exec python3 - <<'PY'
+exec python3 - "$0" "$@" <<'PY'
 import fcntl
 import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import time
 from datetime import datetime
@@ -16,6 +17,9 @@ HERDR = os.environ.get("HERDR_BIN_PATH") or "herdr"
 PANE = os.environ.get("HERDR_PANE_ID", "")
 STATE_DIR = Path(os.environ.get("HERDR_PLUGIN_STATE_DIR") or tempfile.gettempdir())
 LOG = Path(os.environ.get("PLAN_APPROVE_LOG") or STATE_DIR / "plan-approve.log")
+TRACE = STATE_DIR / "diagnostics.jsonl"
+SCRIPT = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else None
+PLUGIN_ID = os.environ.get("HERDR_PLUGIN_ID", "jerryfane.plan-approve")
 TERMINAL_STATUS_LINE = re.compile(r"─{10,}(?:\s+[^\r\n]*)?")
 MORE_LINES = re.compile(r"↑ [1-9]\d* more lines?")
 MENU_HINTS = {"Esc to cancel", "Tab to amend", "ctrl+e to explain", "Enter to select"}
@@ -23,10 +27,14 @@ NUMBERED_OPTION = re.compile(r"(❯\s*)?(\d+)\.\s+(.+)")
 YES_WITH_OPTION = re.compile(r"Yes(?:[ ,+(:–—-].*\S)")
 
 
-def herdr(*args):
+def cli(*args):
     return subprocess.check_output(
-        [HERDR, "pane", *args], text=True, stderr=subprocess.DEVNULL, timeout=5
+        [HERDR, *args], text=True, stderr=subprocess.DEVNULL, timeout=5
     )
+
+
+def herdr(*args):
+    return cli("pane", *args)
 
 
 def blocked_claude():
@@ -34,8 +42,8 @@ def blocked_claude():
     return pane.get("agent") == "claude" and pane.get("agent_status") == "blocked"
 
 
-def read_screen():
-    return herdr("read", PANE, "--source", "visible", "--lines", "40", "--format", "text")
+def read_screen(pane=None):
+    return herdr("read", pane or PANE, "--source", "visible", "--lines", "40", "--format", "text")
 
 
 def yes_no_menu(screen):
@@ -104,34 +112,121 @@ def log(message):
         pass
 
 
+def trace(source, stage, pane=None, **fields):
+    record = {
+        "time": datetime.now().astimezone().isoformat(timespec="milliseconds"),
+        "source": source,
+        "stage": stage,
+        "pid": os.getpid(),
+        "pane": pane,
+        **fields,
+    }
+    try:
+        fd = os.open(TRACE, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(fd, (json.dumps(record) + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def observer():
+    # A separate read-only sample records eligible prompts even if no
+    # pane.agent_status_changed hook runs. Keep screen content in memory only.
+    with (STATE_DIR / f"observer-{SCRIPT.stat().st_ino}.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        previous = {}
+        pending = {}
+        check_plugin_at = 0
+        trace("observer", "started")
+        while True:
+            now = time.monotonic()
+            if now >= check_plugin_at:
+                plugins = json.loads(cli("plugin", "list", "--json"))["result"]["plugins"]
+                if not any(
+                    p["plugin_id"] == PLUGIN_ID
+                    and p["enabled"]
+                    and Path(p["plugin_root"]).resolve() == SCRIPT.parent
+                    for p in plugins
+                ):
+                    trace("observer", "stopped_plugin_changed")
+                    return
+                check_plugin_at = now + 10
+
+            panes = json.loads(herdr("list"))["result"]["panes"]
+            current = {}
+            for pane in panes:
+                if pane.get("agent") != "claude" or pane.get("agent_status") != "blocked":
+                    continue
+                pid = pane["pane_id"]
+                try:
+                    menu = yes_no_menu(read_screen(pid))
+                except (OSError, subprocess.SubprocessError):
+                    if pid in previous:
+                        current[pid] = previous[pid]
+                    trace("observer", "screen_unavailable", pid)
+                    continue
+                current[pid] = menu
+                if pid not in previous or previous[pid] != menu:
+                    token = (pane.get("tokens") or {}).get("num")
+                    sidebar = str(token) if str(token).isdigit() else None
+                    fields = {"sidebar": sidebar, "eligible": menu is not None}
+                    if menu:
+                        fields.update(focused=menu[0] + 1, target=menu[1] + 1)
+                        pending[pid] = now
+                    else:
+                        pending.pop(pid, None)
+                    trace("observer", "blocked_screen", pid, **fields)
+                elif menu and pid in pending and now - pending[pid] >= 8:
+                    trace("observer", "eligible_still_open", pid, target=menu[1] + 1,
+                          waiting_seconds=round(now - pending.pop(pid), 1))
+            for pid in previous.keys() - current.keys():
+                pending.pop(pid, None)
+                trace("observer", "left_blocked", pid)
+            previous = current
+            time.sleep(2)
+
+
 def stable_menu():
     # A blocked event can arrive before Claude has finished drawing the menu.
     deadline = time.monotonic() + 6
     previous = None
     since = None
+    saw_menu = False
     while time.monotonic() < deadline and blocked_claude():
         menu = yes_no_menu(read_screen())
         observed_at = time.monotonic()
         if menu is None:
             previous = None
         elif menu != previous:
+            saw_menu = True
             previous = menu
             since = observed_at
         elif observed_at - since >= 2:
             return menu
         time.sleep(0.25)
+    reason = "left_blocked" if not blocked_claude() else ("menu_unstable" if saw_menu else "menu_ineligible")
+    trace("hook", reason, PANE)
     return None
 
 
 def main():
-    if not re.fullmatch(r"[A-Za-z0-9:_-]+", PANE):
-        return
-    if PANE in os.environ.get("PLAN_APPROVE_EXCLUDE", "").split():
-        return
     event = json.loads(os.environ.get("HERDR_PLUGIN_EVENT_JSON") or "{}")
     while isinstance(event, dict) and isinstance(event.get("data"), dict):
         event = event["data"]
     if not isinstance(event, dict) or event.get("agent_status") != "blocked":
+        return
+    pane = PANE if re.fullmatch(r"[A-Za-z0-9:_-]+", PANE) else None
+    event_pane = event.get("pane_id")
+    if not isinstance(event_pane, str) or not re.fullmatch(r"[A-Za-z0-9:_-]+", event_pane):
+        event_pane = None
+    trace("hook", "received_blocked", pane, event_pane=event_pane)
+    if not pane or (event_pane and event_pane != pane):
+        trace("hook", "pane_context_mismatch", pane, event_pane=event_pane)
+        return
+    if PANE in os.environ.get("PLAN_APPROVE_EXCLUDE", "").split():
+        trace("hook", "pane_excluded", PANE)
         return
 
     lock = STATE_DIR / f"permission-{PANE}.lock"
@@ -141,30 +236,49 @@ def main():
         if menu is None:
             return
 
+        focused, target, content = menu
+        trace("hook", "menu_stable", PANE, focused=focused + 1, target=target + 1)
         # Confirm the current menu and cursor once more before sending keys.
         if not blocked_claude() or yes_no_menu(read_screen()) != menu:
+            trace("hook", "changed_before_key", PANE)
             return
-        focused, target, content = menu
         if os.environ.get("PLAN_APPROVE_DRYRUN") == "1":
+            trace("hook", "dry_run", PANE, target=target + 1)
             log(f"DRYRUN would select option {target + 1} on {PANE}")
             return
         if focused != target:
             direction = "Down" if focused < target else "Up"
             herdr("send-keys", PANE, *([direction] * abs(target - focused)))
+            trace("hook", "cursor_key_sent", PANE, target=target + 1)
             for _ in range(5):
                 time.sleep(0.1)
                 current = yes_no_menu(read_screen())
                 if current != (focused, target, content):
                     break
             if current != (target, target, content) or not blocked_claude():
+                trace("hook", "cursor_not_confirmed", PANE, target=target + 1,
+                      focused=current[0] + 1 if current else None)
                 return
         herdr("send-keys", PANE, "Enter")
+        trace("hook", "enter_sent", PANE, target=target + 1)
         log(f"SELECTED option {target + 1} on {PANE}")
 
 
+mode = sys.argv[2] if len(sys.argv) > 2 else ""
 try:
-    main()
-except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
-    # The pane, its status, and the screen may change before a hook runs.
-    pass
+    if mode == "--start-observer":
+        subprocess.Popen(
+            [str(SCRIPT), "--observe"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, start_new_session=True,
+        )
+    elif mode == "--observe":
+        observer()
+    else:
+        main()
+except BlockingIOError:
+    if not mode:
+        trace("hook", "pane_lock_busy", PANE)
+except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
+    trace("observer" if mode else "hook", "error", PANE if not mode else None,
+          error=type(error).__name__, exit_code=getattr(error, "returncode", None))
 PY
