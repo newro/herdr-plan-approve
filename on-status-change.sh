@@ -104,6 +104,25 @@ def log(message):
         pass
 
 
+def stable_menu():
+    # A blocked event can arrive before Claude has finished drawing the menu.
+    deadline = time.monotonic() + 6
+    previous = None
+    since = None
+    while time.monotonic() < deadline and blocked_claude():
+        menu = yes_no_menu(read_screen())
+        observed_at = time.monotonic()
+        if menu is None:
+            previous = None
+        elif menu != previous:
+            previous = menu
+            since = observed_at
+        elif observed_at - since >= 2:
+            return menu
+        time.sleep(0.25)
+    return None
+
+
 def main():
     if not re.fullmatch(r"[A-Za-z0-9:_-]+", PANE):
         return
@@ -118,16 +137,12 @@ def main():
     lock = STATE_DIR / f"permission-{PANE}.lock"
     with lock.open("a", encoding="utf-8") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if not blocked_claude():
-            return
-        screen = read_screen()
-        menu = yes_no_menu(screen)
+        menu = stable_menu()
         if menu is None:
             return
 
-        # Preserve the upstream two-read check, including the current cursor.
-        time.sleep(2)
-        if not blocked_claude() or read_screen() != screen:
+        # Confirm the current menu and cursor once more before sending keys.
+        if not blocked_claude() or yes_no_menu(read_screen()) != menu:
             return
         focused, target, content = menu
         if os.environ.get("PLAN_APPROVE_DRYRUN") == "1":
