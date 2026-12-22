@@ -23,7 +23,7 @@ PLUGIN_ID = os.environ.get("HERDR_PLUGIN_ID", "jerryfane.plan-approve")
 TERMINAL_STATUS_LINE = re.compile(r"─{10,}(?:\s+[^\r\n]*)?")
 MODAL_TOP_RULE = re.compile(r"─{10,}")
 MORE_LINES = re.compile(r"↑ [1-9]\d* more lines?")
-MENU_HINTS = {"Esc to cancel", "Tab to amend", "ctrl+e to explain", "Enter to select"}
+MENU_HINTS = {"esc to cancel", "tab to amend", "ctrl+e to explain", "enter to select"}
 NUMBERED_OPTION = re.compile(r"(❯\s*)?(\d+)\.\s+(.+)")
 YES_WITH_OPTION = re.compile(r"Yes(?:[ ,+(:–—-].*\S)")
 
@@ -64,8 +64,8 @@ def yes_no_menu(screen):
         lines.pop()
     if len(lines) < 4:
         return None
-    hints = set(re.split(r"\s*·\s*", lines.pop()))
-    if "Esc to cancel" not in hints or not hints <= MENU_HINTS:
+    hints = set(re.split(r"\s*·\s*", lines.pop().casefold()))
+    if "esc to cancel" not in hints or not hints <= MENU_HINTS:
         return None
     if lines and MORE_LINES.fullmatch(lines[-1]):
         lines.pop()
