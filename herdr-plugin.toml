@@ -1,7 +1,7 @@
 id = "jerryfane.plan-approve"
 name = "Plan Approve"
 version = "0.1.0"
-description = "Select Yes on Claude Code confirmation dialogs and record approval diagnostics."
+description = "Select Yes on Claude Code confirmations and Codex questions, with diagnostic logs."
 min_herdr_version = "0.8.0"
 platforms = ["linux", "macos"]
 

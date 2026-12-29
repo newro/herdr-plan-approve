@@ -35,6 +35,10 @@ KEY_HINT = re.compile(
 NUMBERED_OPTION = re.compile(r"([❯›]\s*)?(\d+)\.\s+(.+)")
 YES_WITH_OPTION = re.compile(r"Yes(?:[ ,+(:–—-].*\S)", re.IGNORECASE)
 NO_OPTION = re.compile(r"No(?:[ ,+(:–—-].*\S)?", re.IGNORECASE)
+CODEX_QUESTION = re.compile(r"Question \d+/\d+(?: \(\d+ unanswered\))?(?: · .*)?")
+CODEX_SUBMIT = re.compile(r"\bto submit (?:answer|all)\b")
+CODEX_APPROVAL_FOOTER = re.compile(r"\b(?:enter|return) to (?:confirm|approve)\b")
+SUPPORTED_AGENTS = {"claude", "codex"}
 
 
 def cli(*args):
@@ -47,9 +51,13 @@ def herdr(*args):
     return cli("pane", *args)
 
 
-def blocked_claude():
-    pane = json.loads(herdr("get", PANE))["result"]["pane"]
-    return pane.get("agent") == "claude" and pane.get("agent_status") == "blocked"
+def pane_info():
+    return json.loads(herdr("get", PANE))["result"]["pane"]
+
+
+def blocked_agent(agent):
+    pane = pane_info()
+    return pane.get("agent") == agent and pane.get("agent_status") == "blocked"
 
 
 def read_screen(pane=None):
@@ -63,6 +71,67 @@ def modal_content(lines, first_option):
         if MODAL_TOP_RULE.fullmatch(lines[i]):
             return tuple(lines[i + 1:])
     return tuple(lines)
+
+
+def yes_target(labels):
+    if not labels or (labels[0][0], labels[0][1].casefold()) != ("1", "yes"):
+        return None
+    if len(labels) == 2 and labels[1][0] == "2" and NO_OPTION.fullmatch(labels[1][1]):
+        return 0
+    if (
+        len(labels) == 3
+        and labels[1][0] == "2"
+        and YES_WITH_OPTION.fullmatch(labels[1][1])
+        and labels[2][0] == "3"
+        and NO_OPTION.fullmatch(labels[2][1])
+    ):
+        return 1
+    return None
+
+
+def codex_question_menu(screen):
+    rows = [line for line in screen.splitlines() if line.strip()]
+    lines = [line.strip() for line in rows]
+    if lines and TERMINAL_STATUS_LINE.fullmatch(lines[-1]):
+        lines.pop()
+    hints = []
+    while lines and KEY_HINT.match(lines[-1]):
+        hints.append(lines.pop().casefold())
+    footer = " ".join(hints)
+    # The request_user_input overlay exposes notes and answer submission.
+    # Require those controls so execution and permission dialogs stay manual.
+    if (
+        "to add notes" not in footer
+        or "to clear notes" in footer
+        or CODEX_APPROVAL_FOOTER.search(footer)
+        or not CODEX_SUBMIT.search(footer)
+    ):
+        return None
+    start = next((i for i in range(len(lines) - 1, -1, -1) if CODEX_QUESTION.fullmatch(lines[i])), None)
+    if start is None:
+        return None
+
+    options = []
+    for i in range(start + 1, len(lines)):
+        match = NUMBERED_OPTION.fullmatch(lines[i])
+        if match:
+            focused, number, label_and_description = match.groups()
+            label = re.split(r"\s{2,}", label_and_description, maxsplit=1)[0]
+            options.append((bool(focused), number, label))
+            lines[i] = f"{number}. {label_and_description}"
+        elif options and len(rows[i]) - len(rows[i].lstrip()) < 4:
+            return None
+    target = yes_target([(number, label) for _, number, label in options])
+    focused = [i for i, (selected, _, _) in enumerate(options) if selected]
+    if target is None or len(focused) != 1:
+        return None
+    return focused[0], target, tuple(lines[start:])
+
+
+def agent_menu(screen, agent):
+    if agent == "codex":
+        return codex_question_menu(screen)
+    return yes_no_menu(screen)
 
 
 def yes_no_menu(screen):
@@ -100,24 +169,8 @@ def yes_no_menu(screen):
             if not options or options[0][2] != "3" or len(rows[i]) - len(rows[i].lstrip()) < 4:
                 break
 
-    labels = [(number, label) for _, _, number, label in options]
-    if (
-        len(labels) == 2
-        and (labels[0][0], labels[0][1].casefold()) == ("1", "yes")
-        and labels[1][0] == "2"
-        and NO_OPTION.fullmatch(labels[1][1])
-    ):
-        target = 0
-    elif (
-        len(labels) == 3
-        and (labels[0][0], labels[0][1].casefold()) == ("1", "yes")
-        and labels[1][0] == "2"
-        and YES_WITH_OPTION.fullmatch(labels[1][1])
-        and labels[2][0] == "3"
-        and NO_OPTION.fullmatch(labels[2][1])
-    ):
-        target = 1
-    else:
+    target = yes_target([(number, label) for _, _, number, label in options])
+    if target is None:
         question, yes, no = lines[-3:]
         # Without numbers, a question or a blank row must mark the start
         # of the two choices.
@@ -194,11 +247,12 @@ def observer():
             panes = json.loads(herdr("list"))["result"]["panes"]
             current = {}
             for pane in panes:
-                if pane.get("agent") != "claude" or pane.get("agent_status") != "blocked":
+                agent = pane.get("agent")
+                if agent not in SUPPORTED_AGENTS or pane.get("agent_status") != "blocked":
                     continue
                 pid = pane["pane_id"]
                 try:
-                    menu = yes_no_menu(read_screen(pid))
+                    menu = agent_menu(read_screen(pid), agent)
                 except (OSError, subprocess.SubprocessError):
                     if pid in previous:
                         current[pid] = previous[pid]
@@ -208,7 +262,7 @@ def observer():
                 if pid not in previous or previous[pid] != menu:
                     token = (pane.get("tokens") or {}).get("num")
                     sidebar = str(token) if str(token).isdigit() else None
-                    fields = {"sidebar": sidebar, "eligible": menu is not None}
+                    fields = {"sidebar": sidebar, "agent": agent, "eligible": menu is not None}
                     if menu:
                         fields.update(focused=menu[0] + 1, target=menu[1] + 1)
                         pending[pid] = now
@@ -225,15 +279,15 @@ def observer():
             time.sleep(2)
 
 
-def stable_menu(previous_content=None, deadline=None):
+def stable_menu(agent, previous_content=None, deadline=None):
     # A blocked event can arrive before Claude has finished drawing the menu.
     if deadline is None:
         deadline = time.monotonic() + 6
     previous = None
     since = None
     saw_menu = False
-    while time.monotonic() < deadline and blocked_claude():
-        menu = yes_no_menu(read_screen())
+    while time.monotonic() < deadline and blocked_agent(agent):
+        menu = agent_menu(read_screen(), agent)
         observed_at = time.monotonic()
         if menu is None or menu[2] == previous_content:
             previous = None
@@ -244,7 +298,7 @@ def stable_menu(previous_content=None, deadline=None):
         elif observed_at - since >= 2:
             return menu
         time.sleep(0.25)
-    reason = "left_blocked" if not blocked_claude() else ("menu_unstable" if saw_menu else "menu_ineligible")
+    reason = "left_blocked" if not blocked_agent(agent) else ("menu_unstable" if saw_menu else "menu_ineligible")
     trace("hook", reason, PANE, followup=previous_content is not None)
     return None
 
@@ -270,26 +324,30 @@ def main():
     lock = STATE_DIR / f"permission-{PANE}.lock"
     with lock.open("a", encoding="utf-8") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        menu = stable_menu()
+        agent = pane_info().get("agent")
+        if agent not in SUPPORTED_AGENTS:
+            trace("hook", "unsupported_agent", PANE)
+            return
+        menu = stable_menu(agent)
         if menu is None:
             return
 
-        if not select_menu(menu):
+        if not select_menu(menu, agent):
             return
         # Multiple permission requests can share one continuous blocked state.
         # Only advance to a different prompt, for a bounded time after Enter.
         deadline = time.monotonic() + 10
-        while menu := stable_menu(previous_content=menu[2], deadline=deadline):
+        while menu := stable_menu(agent, previous_content=menu[2], deadline=deadline):
             trace("hook", "followup_menu", PANE)
-            if not select_menu(menu):
+            if not select_menu(menu, agent):
                 break
 
 
-def select_menu(menu):
+def select_menu(menu, agent):
     focused, target, content = menu
     trace("hook", "menu_stable", PANE, focused=focused + 1, target=target + 1)
     # Confirm the current menu and cursor once more before sending keys.
-    if not blocked_claude() or yes_no_menu(read_screen()) != menu:
+    if not blocked_agent(agent) or agent_menu(read_screen(), agent) != menu:
         trace("hook", "changed_before_key", PANE)
         return False
     if os.environ.get("PLAN_APPROVE_DRYRUN") == "1":
@@ -302,7 +360,7 @@ def select_menu(menu):
         trace("hook", "cursor_key_sent", PANE, target=target + 1)
         for _ in range(5):
             time.sleep(0.1)
-            current = yes_no_menu(read_screen())
+            current = agent_menu(read_screen(), agent)
             if current == (target, target, content):
                 break
             if current and current[1:] != (target, content):
@@ -312,7 +370,7 @@ def select_menu(menu):
             trace("hook", "cursor_timeout", PANE, target=target + 1,
                   focused=current[0] + 1 if current else None)
             return False
-        if not blocked_claude():
+        if not blocked_agent(agent):
             trace("hook", "left_blocked_after_cursor_key", PANE)
             return False
     herdr("send-keys", PANE, "Enter")
