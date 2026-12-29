@@ -23,7 +23,13 @@ PLUGIN_ID = os.environ.get("HERDR_PLUGIN_ID", "jerryfane.plan-approve")
 TERMINAL_STATUS_LINE = re.compile(r"─{10,}(?:\s+[^\r\n]*)?")
 MODAL_TOP_RULE = re.compile(r"─{10,}")
 MORE_LINES = re.compile(r"↑ [1-9]\d* more lines?")
-MENU_HINTS = {"esc to cancel", "tab to amend", "ctrl+e to explain", "enter to select"}
+MENU_HINTS = {
+    "esc to cancel",
+    "tab to amend",
+    "ctrl+e to explain",
+    "enter to select",
+    "ctrl+x ctrl+k twice to stop background agents",
+}
 NUMBERED_OPTION = re.compile(r"(❯\s*)?(\d+)\.\s+(.+)")
 YES_WITH_OPTION = re.compile(r"Yes(?:[ ,+(:–—-].*\S)")
 
