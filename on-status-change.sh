@@ -23,17 +23,18 @@ PLUGIN_ID = os.environ.get("HERDR_PLUGIN_ID", "jerryfane.plan-approve")
 TERMINAL_STATUS_LINE = re.compile(r"─{10,}(?:\s+[^\r\n]*)?")
 MODAL_TOP_RULE = re.compile(r"─{10,}")
 MORE_LINES = re.compile(r"↑ [1-9]\d* more lines?")
-MENU_HINTS = {
-    "esc to cancel",
-    "tab to amend",
-    "ctrl+e to explain",
-    "enter to confirm",
-    "enter to select",
-    "ctrl+x ctrl+k twice to stop background agents",
-}
-NUMBERED_OPTION = re.compile(r"(❯\s*)?(\d+)\.\s+(.+)")
-NO_LABELS = {"No", "No, and tell Claude what to do differently"}
-YES_WITH_OPTION = re.compile(r"Yes(?:[ ,+(:–—-].*\S)")
+KEY_NAME = (
+    r"(?:enter|return|esc(?:ape)?|tab|space|backspace|arrow keys?|up|down|left|right"
+    r"|[↑↓←→]|(?:ctrl|control|alt|option|shift|cmd|meta)\+[a-z0-9]+)"
+)
+KEY_HINT = re.compile(
+    rf"^(?:press\s+)?{KEY_NAME}(?:(?:\s+|/){KEY_NAME})*(?:\s+(?:twice|again))?"
+    r"(?:\s+(?:to|for)\b|\s*$)",
+    re.IGNORECASE,
+)
+NUMBERED_OPTION = re.compile(r"([❯›]\s*)?(\d+)\.\s+(.+)")
+YES_WITH_OPTION = re.compile(r"Yes(?:[ ,+(:–—-].*\S)", re.IGNORECASE)
+NO_OPTION = re.compile(r"No(?:[ ,+(:–—-].*\S)?", re.IGNORECASE)
 
 
 def cli(*args):
@@ -65,15 +66,21 @@ def modal_content(lines, first_option):
 
 
 def yes_no_menu(screen):
-    rows = [line for line in screen.splitlines() if line.strip(" \t│")]
+    indexed_rows = [(i, line) for i, line in enumerate(screen.splitlines()) if line.strip(" \t│")]
+    rows = [line for _, line in indexed_rows]
     lines = [line.strip(" \t│") for line in rows]
     # Claude can render its session status below the active modal.
-    if lines and TERMINAL_STATUS_LINE.fullmatch(lines[-1]):
+    closed_menu = bool(lines and TERMINAL_STATUS_LINE.fullmatch(lines[-1]))
+    if closed_menu:
         lines.pop()
-    if len(lines) < 4:
-        return None
-    hints = set(re.split(r"\s*·\s*", lines.pop().casefold()))
-    if "esc to cancel" not in hints or not hints <= MENU_HINTS:
+    while lines:
+        # Recognize the shortcut syntax without depending on its wording.
+        hints = [part.strip() for part in lines[-1].split("·") if part.strip()]
+        if not hints or not all(KEY_HINT.match(hint) for hint in hints):
+            break
+        lines.pop()
+        closed_menu = True
+    if not closed_menu:
         return None
     if lines and MORE_LINES.fullmatch(lines[-1]):
         lines.pop()
@@ -94,20 +101,29 @@ def yes_no_menu(screen):
                 break
 
     labels = [(number, label) for _, _, number, label in options]
-    if len(labels) == 2 and labels[0] == ("1", "Yes") and labels[1][0] == "2" and labels[1][1] in NO_LABELS:
+    if (
+        len(labels) == 2
+        and (labels[0][0], labels[0][1].casefold()) == ("1", "yes")
+        and labels[1][0] == "2"
+        and NO_OPTION.fullmatch(labels[1][1])
+    ):
         target = 0
     elif (
         len(labels) == 3
-        and labels[0] == ("1", "Yes")
+        and (labels[0][0], labels[0][1].casefold()) == ("1", "yes")
         and labels[1][0] == "2"
         and YES_WITH_OPTION.fullmatch(labels[1][1])
         and labels[2][0] == "3"
-        and labels[2][1] in NO_LABELS
+        and NO_OPTION.fullmatch(labels[2][1])
     ):
         target = 1
     else:
         question, yes, no = lines[-3:]
-        if not question.endswith(("?", "？")):
+        # Without numbers, a question or a blank row must mark the start
+        # of the two choices.
+        question_row = indexed_rows[len(lines) - 3][0]
+        first_option_row = indexed_rows[len(lines) - 2][0]
+        if not question.endswith(("?", "？")) and first_option_row == question_row + 1:
             return None
         if (yes, no) == ("❯ Yes", "No"):
             lines[-2:] = ["Yes", "No"]
