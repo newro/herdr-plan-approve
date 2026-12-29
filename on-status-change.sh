@@ -206,16 +206,17 @@ def observer():
             time.sleep(2)
 
 
-def stable_menu():
+def stable_menu(previous_content=None, deadline=None):
     # A blocked event can arrive before Claude has finished drawing the menu.
-    deadline = time.monotonic() + 6
+    if deadline is None:
+        deadline = time.monotonic() + 6
     previous = None
     since = None
     saw_menu = False
     while time.monotonic() < deadline and blocked_claude():
         menu = yes_no_menu(read_screen())
         observed_at = time.monotonic()
-        if menu is None:
+        if menu is None or menu[2] == previous_content:
             previous = None
         elif menu != previous:
             saw_menu = True
@@ -225,7 +226,7 @@ def stable_menu():
             return menu
         time.sleep(0.25)
     reason = "left_blocked" if not blocked_claude() else ("menu_unstable" if saw_menu else "menu_ineligible")
-    trace("hook", reason, PANE)
+    trace("hook", reason, PANE, followup=previous_content is not None)
     return None
 
 
@@ -254,38 +255,51 @@ def main():
         if menu is None:
             return
 
-        focused, target, content = menu
-        trace("hook", "menu_stable", PANE, focused=focused + 1, target=target + 1)
-        # Confirm the current menu and cursor once more before sending keys.
-        if not blocked_claude() or yes_no_menu(read_screen()) != menu:
-            trace("hook", "changed_before_key", PANE)
+        if not select_menu(menu):
             return
-        if os.environ.get("PLAN_APPROVE_DRYRUN") == "1":
-            trace("hook", "dry_run", PANE, target=target + 1)
-            log(f"DRYRUN would select option {target + 1} on {PANE}")
-            return
-        if focused != target:
-            direction = "Down" if focused < target else "Up"
-            herdr("send-keys", PANE, *([direction] * abs(target - focused)))
-            trace("hook", "cursor_key_sent", PANE, target=target + 1)
-            for _ in range(5):
-                time.sleep(0.1)
-                current = yes_no_menu(read_screen())
-                if current == (target, target, content):
-                    break
-                if current and current[1:] != (target, content):
-                    trace("hook", "prompt_changed_after_cursor_key", PANE, target=target + 1)
-                    return
-            if current != (target, target, content):
-                trace("hook", "cursor_timeout", PANE, target=target + 1,
-                      focused=current[0] + 1 if current else None)
-                return
-            if not blocked_claude():
-                trace("hook", "left_blocked_after_cursor_key", PANE)
-                return
-        herdr("send-keys", PANE, "Enter")
-        trace("hook", "enter_sent", PANE, target=target + 1)
-        log(f"SELECTED option {target + 1} on {PANE}")
+        # Multiple permission requests can share one continuous blocked state.
+        # Only advance to a different prompt, for a bounded time after Enter.
+        deadline = time.monotonic() + 10
+        while menu := stable_menu(previous_content=menu[2], deadline=deadline):
+            trace("hook", "followup_menu", PANE)
+            if not select_menu(menu):
+                break
+
+
+def select_menu(menu):
+    focused, target, content = menu
+    trace("hook", "menu_stable", PANE, focused=focused + 1, target=target + 1)
+    # Confirm the current menu and cursor once more before sending keys.
+    if not blocked_claude() or yes_no_menu(read_screen()) != menu:
+        trace("hook", "changed_before_key", PANE)
+        return False
+    if os.environ.get("PLAN_APPROVE_DRYRUN") == "1":
+        trace("hook", "dry_run", PANE, target=target + 1)
+        log(f"DRYRUN would select option {target + 1} on {PANE}")
+        return False
+    if focused != target:
+        direction = "Down" if focused < target else "Up"
+        herdr("send-keys", PANE, *([direction] * abs(target - focused)))
+        trace("hook", "cursor_key_sent", PANE, target=target + 1)
+        for _ in range(5):
+            time.sleep(0.1)
+            current = yes_no_menu(read_screen())
+            if current == (target, target, content):
+                break
+            if current and current[1:] != (target, content):
+                trace("hook", "prompt_changed_after_cursor_key", PANE, target=target + 1)
+                return False
+        if current != (target, target, content):
+            trace("hook", "cursor_timeout", PANE, target=target + 1,
+                  focused=current[0] + 1 if current else None)
+            return False
+        if not blocked_claude():
+            trace("hook", "left_blocked_after_cursor_key", PANE)
+            return False
+    herdr("send-keys", PANE, "Enter")
+    trace("hook", "enter_sent", PANE, target=target + 1)
+    log(f"SELECTED option {target + 1} on {PANE}")
+    return True
 
 
 mode = sys.argv[2] if len(sys.argv) > 2 else ""
