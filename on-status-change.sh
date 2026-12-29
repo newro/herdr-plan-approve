@@ -27,10 +27,12 @@ MENU_HINTS = {
     "esc to cancel",
     "tab to amend",
     "ctrl+e to explain",
+    "enter to confirm",
     "enter to select",
     "ctrl+x ctrl+k twice to stop background agents",
 }
 NUMBERED_OPTION = re.compile(r"(❯\s*)?(\d+)\.\s+(.+)")
+NO_LABELS = {"No", "No, and tell Claude what to do differently"}
 YES_WITH_OPTION = re.compile(r"Yes(?:[ ,+(:–—-].*\S)")
 
 
@@ -92,14 +94,15 @@ def yes_no_menu(screen):
                 break
 
     labels = [(number, label) for _, _, number, label in options]
-    if labels == [("1", "Yes"), ("2", "No")]:
+    if len(labels) == 2 and labels[0] == ("1", "Yes") and labels[1][0] == "2" and labels[1][1] in NO_LABELS:
         target = 0
     elif (
         len(labels) == 3
         and labels[0] == ("1", "Yes")
         and labels[1][0] == "2"
         and YES_WITH_OPTION.fullmatch(labels[1][1])
-        and labels[2] == ("3", "No")
+        and labels[2][0] == "3"
+        and labels[2][1] in NO_LABELS
     ):
         target = 1
     else:
